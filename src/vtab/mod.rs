@@ -323,6 +323,9 @@ pub trait CreateVTab<'vtab>: VTab<'vtab> {
     /// Called during PRAGMA integrity_check to validate virtual table
     ///
     /// Return Ok(None) if the table is valid, or Ok(Some(error_message)) if corrupted.
+    /// The message becomes a row of the pragma's result, and the check goes on with
+    /// the next table. An `Error::SqliteFailure` ends the check with that error; any
+    /// other error or a panic becomes a row too.
     /// Available only with SQLite 3.44.0+
     ///
     /// Default implementation returns Ok(None) (no validation performed).
@@ -1353,12 +1356,17 @@ where
 
     match no_unwind(|| (*vt).integrity(schema_str, table_str, flags)) {
         Ok(None) => ffi::SQLITE_OK,
-        Ok(Some(err_msg)) => {
-            // Allocate error message using sqlite3_malloc64 (compatible with loadable_extension)
-            *pz_err = alloc(&err_msg);
-            ffi::SQLITE_ERROR
+        // An error code would end the whole check and `SQLite` would throw the message away. So a finding is not an error.
+        Ok(Some(finding)) => {
+            *pz_err = alloc(&finding);
+            ffi::SQLITE_OK
         }
-        Err(_) => ffi::SQLITE_ERROR,
+        // `SQLite` itself failed (busy, interrupted, no memory): the check did not finish
+        Err(Error::SqliteFailure(err, _)) => err.extended_code,
+        Err(err) => {
+            *pz_err = alloc(&format!("cannot check the table: {err}"));
+            ffi::SQLITE_OK
+        }
     }
 }
 
@@ -1677,6 +1685,19 @@ mod test {
                 enter("destroy");
                 Ok(())
             }
+
+            fn integrity(&self, _: &str, table: &str, _: c_int) -> Result<Option<String>> {
+                enter("integrity");
+                match table {
+                    "damaged" => Ok(Some("a row is missing".to_owned())),
+                    "unreadable" => Err(Error::ModuleError("no settings".to_owned())),
+                    "busy" => Err(Error::SqliteFailure(
+                        ffi::Error::new(ffi::SQLITE_BUSY),
+                        None,
+                    )),
+                    _ => Ok(None),
+                }
+            }
         }
 
         impl UpdateVTab<'_> for Table {
@@ -1783,6 +1804,54 @@ mod test {
             db.execute_batch(sql)?;
             panicking::panic_in("");
         }
+        Ok(())
+    }
+
+    /// The rows of `PRAGMA integrity_check`, or the error that ended it.
+    fn integrity_check(db: &crate::Connection) -> crate::Result<Vec<String>> {
+        db.prepare("PRAGMA integrity_check")?
+            .query_map([], |row| row.get(0))?
+            .collect()
+    }
+
+    #[test]
+    fn test_integrity_findings_are_rows() -> crate::Result<()> {
+        if crate::version_number() < 3_044_000 {
+            return Ok(()); // no xIntegrity
+        }
+        let db = crate::Connection::open_in_memory()?;
+        db.create_module(
+            c"panicking",
+            super::update_module_with_tx::<panicking::Table>(),
+            None,
+        )?;
+        db.execute_batch("CREATE VIRTUAL TABLE healthy USING panicking")?;
+        assert_eq!(integrity_check(&db)?, ["ok"]);
+
+        // One finding does not hide the next
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE damaged USING panicking;
+             CREATE VIRTUAL TABLE unreadable USING panicking;",
+        )?;
+        let mut findings = integrity_check(&db)?;
+        findings.sort();
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(findings[0].contains("a row is missing"), "{findings:?}");
+        assert!(findings[1].contains("no settings"), "{findings:?}");
+
+        panicking::panic_in("integrity");
+        let findings = integrity_check(&db);
+        panicking::panic_in("");
+        let findings = findings?;
+        assert_eq!(findings.len(), 3, "{findings:?}");
+        assert!(findings.iter().all(|row| row.contains("unwinding panic")));
+
+        db.execute_batch("CREATE VIRTUAL TABLE busy USING panicking")?;
+        let error = integrity_check(&db).expect_err("the check did not finish");
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(crate::ErrorCode::DatabaseBusy)
+        );
         Ok(())
     }
 
