@@ -13,6 +13,7 @@ use std::borrow::Cow::{self, Borrowed, Owned};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::marker::PhantomData;
 use std::ops::Deref;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 
@@ -1198,6 +1199,13 @@ pub fn parameter(c_slice: &[u8]) -> Result<(&str, &str)> {
     }
 }
 
+/// Run a method of a virtual table that `SQLite` called. A panic must not leave a callback: that aborts the process.
+///
+/// `eof` and the `drop`s are not run through this, since they cannot report an error.
+fn no_unwind<T>(method: impl FnOnce() -> Result<T>) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(method)).unwrap_or(Err(Error::UnwindingPanic))
+}
+
 unsafe extern "C" fn rust_create<'vtab, T>(
     db: *mut ffi::sqlite3,
     aux: *mut c_void,
@@ -1216,7 +1224,7 @@ where
         .iter()
         .map(|&cs| CStr::from_ptr(cs).to_bytes()) // FIXME .to_str() -> Result<&str, Utf8Error>
         .collect::<Vec<_>>();
-    match T::create(&mut conn, aux.as_ref(), &vec[..]) {
+    match no_unwind(|| T::create(&mut conn, aux.as_ref(), &vec[..])) {
         Ok((sql, vtab)) => match std::ffi::CString::new(sql) {
             Ok(c_sql) => {
                 let rc = ffi::sqlite3_declare_vtab(db, c_sql.as_ptr());
@@ -1256,7 +1264,7 @@ where
         .iter()
         .map(|&cs| CStr::from_ptr(cs).to_bytes()) // FIXME .to_str() -> Result<&str, Utf8Error>
         .collect::<Vec<_>>();
-    match T::connect(&mut conn, aux.as_ref(), &vec[..]) {
+    match no_unwind(|| T::connect(&mut conn, aux.as_ref(), &vec[..])) {
         Ok((sql, vtab)) => match std::ffi::CString::new(sql) {
             Ok(c_sql) => {
                 let rc = ffi::sqlite3_declare_vtab(db, c_sql.as_ptr());
@@ -1287,7 +1295,7 @@ where
 {
     let vt = vtab.cast::<T>();
     let mut idx_info = IndexInfo(info);
-    vtab_error(vtab, (*vt).best_index(&mut idx_info))
+    vtab_error(vtab, no_unwind(|| (*vt).best_index(&mut idx_info)))
 }
 
 unsafe extern "C" fn rust_disconnect<'vtab, T>(vtab: *mut sqlite3_vtab) -> c_int
@@ -1310,7 +1318,7 @@ where
         return ffi::SQLITE_OK;
     }
     let vt = vtab.cast::<T>();
-    match (*vt).destroy() {
+    match no_unwind(|| (*vt).destroy()) {
         Ok(_) => {
             drop(Box::from_raw(vt));
             ffi::SQLITE_OK
@@ -1343,7 +1351,7 @@ where
         Err(_) => return ffi::SQLITE_ERROR,
     };
 
-    match (*vt).integrity(schema_str, table_str, flags) {
+    match no_unwind(|| (*vt).integrity(schema_str, table_str, flags)) {
         Ok(None) => ffi::SQLITE_OK,
         Ok(Some(err_msg)) => {
             // Allocate error message using sqlite3_malloc64 (compatible with loadable_extension)
@@ -1362,7 +1370,7 @@ where
     T: VTab<'vtab> + 'vtab,
 {
     let vt = vtab.cast::<T>();
-    match (*vt).open() {
+    match no_unwind(|| (*vt).open()) {
         Ok(cursor) => {
             let boxed_cursor: *mut T::Cursor = Box::into_raw(Box::new(cursor));
             *pp_cursor = boxed_cursor.cast::<sqlite3_vtab_cursor>();
@@ -1401,7 +1409,10 @@ where
     let args = slice::from_raw_parts_mut(argv, argc as usize);
     let values = Values { args };
     let cr = cursor as *mut C;
-    cursor_error(cursor, (*cr).filter(idx_num, idx_name, &Filters { values }))
+    cursor_error(
+        cursor,
+        no_unwind(|| (*cr).filter(idx_num, idx_name, &Filters { values })),
+    )
 }
 
 unsafe extern "C" fn rust_next<C>(cursor: *mut sqlite3_vtab_cursor) -> c_int
@@ -1409,7 +1420,7 @@ where
     C: VTabCursor,
 {
     let cr = cursor as *mut C;
-    cursor_error(cursor, (*cr).next())
+    cursor_error(cursor, no_unwind(|| (*cr).next()))
 }
 
 unsafe extern "C" fn rust_eof<C>(cursor: *mut sqlite3_vtab_cursor) -> c_int
@@ -1430,7 +1441,7 @@ where
 {
     let cr = cursor.cast::<C>();
     let mut ctxt = Context(ctx);
-    result_error(ctx, (*cr).column(&mut ctxt, i))
+    result_error(ctx, no_unwind(|| (*cr).column(&mut ctxt, i)))
 }
 
 unsafe extern "C" fn rust_rowid<C>(
@@ -1441,7 +1452,7 @@ where
     C: VTabCursor,
 {
     let cr = cursor.cast::<C>();
-    match (*cr).rowid() {
+    match no_unwind(|| (*cr).rowid()) {
         Ok(rowid) => {
             *p_rowid = rowid;
             ffi::SQLITE_OK
@@ -1463,11 +1474,11 @@ where
     let args = slice::from_raw_parts_mut(argv, argc as usize);
     let vt = vtab.cast::<T>();
     let r = if args.len() == 1 {
-        (*vt).delete(ValueRef::from_value(args[0]))
+        no_unwind(|| (*vt).delete(ValueRef::from_value(args[0])))
     } else if ffi::sqlite3_value_type(args[0]) == ffi::SQLITE_NULL {
         // TODO Make the distinction between argv[1] == NULL and argv[1] != NULL ?
         let values = Values { args };
-        match (*vt).insert(&Inserts { values }) {
+        match no_unwind(|| (*vt).insert(&Inserts { values })) {
             Ok(rowid) => {
                 *p_rowid = rowid;
                 Ok(())
@@ -1476,7 +1487,7 @@ where
         }
     } else {
         let values = Values { args };
-        (*vt).update(&Updates { values })
+        no_unwind(|| (*vt).update(&Updates { values }))
     };
     vtab_error(vtab, r)
 }
@@ -1486,28 +1497,28 @@ where
     T: TransactionVTab<'vtab>,
 {
     let vt = vtab.cast::<T>();
-    vtab_error(vtab, (*vt).begin())
+    vtab_error(vtab, no_unwind(|| (*vt).begin()))
 }
 unsafe extern "C" fn rust_sync<'vtab, T>(vtab: *mut sqlite3_vtab) -> c_int
 where
     T: TransactionVTab<'vtab>,
 {
     let vt = vtab.cast::<T>();
-    vtab_error(vtab, (*vt).sync())
+    vtab_error(vtab, no_unwind(|| (*vt).sync()))
 }
 unsafe extern "C" fn rust_commit<'vtab, T>(vtab: *mut sqlite3_vtab) -> c_int
 where
     T: TransactionVTab<'vtab>,
 {
     let vt = vtab.cast::<T>();
-    vtab_error(vtab, (*vt).commit())
+    vtab_error(vtab, no_unwind(|| (*vt).commit()))
 }
 unsafe extern "C" fn rust_rollback<'vtab, T>(vtab: *mut sqlite3_vtab) -> c_int
 where
     T: TransactionVTab<'vtab>,
 {
     let vt = vtab.cast::<T>();
-    vtab_error(vtab, (*vt).rollback())
+    vtab_error(vtab, no_unwind(|| (*vt).rollback()))
 }
 
 /// Virtual table cursors can set an error message by assigning a string to
@@ -1590,6 +1601,190 @@ mod vtablog;
 mod test {
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     use wasm_bindgen_test::wasm_bindgen_test as test;
+
+    /// A table whose every method panics when it is told to.
+    mod panicking {
+        use crate::ffi;
+        use crate::types::ValueRef;
+        use crate::vtab::*;
+        use std::cell::Cell;
+        use std::marker::PhantomData;
+
+        thread_local! { static PANIC_IN: Cell<&'static str> = const { Cell::new("") }; }
+
+        pub fn panic_in(method: &'static str) {
+            PANIC_IN.set(method);
+        }
+
+        fn enter(method: &str) {
+            assert_ne!(PANIC_IN.get(), method, "told to panic");
+        }
+
+        #[repr(C)]
+        pub struct Table {
+            base: ffi::sqlite3_vtab,
+        }
+
+        #[repr(C)]
+        pub struct Cursor<'vtab> {
+            base: ffi::sqlite3_vtab_cursor,
+            row: i64,
+            phantom: PhantomData<&'vtab Table>,
+        }
+
+        unsafe impl<'vtab> VTab<'vtab> for Table {
+            type Aux = ();
+            type Cursor = Cursor<'vtab>;
+
+            fn connect(
+                _: &mut VTabConnection,
+                _: Option<&()>,
+                _: &[&[u8]],
+            ) -> Result<(String, Self)> {
+                enter("connect");
+                let base = ffi::sqlite3_vtab::default();
+                Ok(("CREATE TABLE x(value)".to_owned(), Self { base }))
+            }
+
+            fn best_index(&self, _: &mut IndexInfo) -> Result<()> {
+                enter("best_index");
+                Ok(())
+            }
+
+            fn open(&'vtab mut self) -> Result<Cursor<'vtab>> {
+                enter("open");
+                Ok(Cursor {
+                    base: ffi::sqlite3_vtab_cursor::default(),
+                    row: 0,
+                    phantom: PhantomData,
+                })
+            }
+        }
+
+        impl CreateVTab<'_> for Table {
+            const KIND: VTabKind = VTabKind::Default;
+
+            fn create(
+                db: &mut VTabConnection,
+                aux: Option<&()>,
+                args: &[&[u8]],
+            ) -> Result<(String, Self)> {
+                enter("create");
+                Self::connect(db, aux, args)
+            }
+
+            fn destroy(&self) -> Result<()> {
+                enter("destroy");
+                Ok(())
+            }
+        }
+
+        impl UpdateVTab<'_> for Table {
+            fn delete(&mut self, _: ValueRef<'_>) -> Result<()> {
+                enter("delete");
+                Ok(())
+            }
+            fn insert(&mut self, _: &Inserts<'_>) -> Result<i64> {
+                enter("insert");
+                Ok(1)
+            }
+            fn update(&mut self, _: &Updates<'_>) -> Result<()> {
+                enter("update");
+                Ok(())
+            }
+        }
+
+        impl TransactionVTab<'_> for Table {
+            fn begin(&mut self) -> Result<()> {
+                enter("begin");
+                Ok(())
+            }
+            fn sync(&mut self) -> Result<()> {
+                enter("sync");
+                Ok(())
+            }
+            fn commit(&mut self) -> Result<()> {
+                enter("commit");
+                Ok(())
+            }
+            fn rollback(&mut self) -> Result<()> {
+                enter("rollback");
+                Ok(())
+            }
+        }
+
+        unsafe impl VTabCursor for Cursor<'_> {
+            fn filter(&mut self, _: c_int, _: Option<&str>, _: &Filters<'_>) -> Result<()> {
+                enter("filter");
+                self.row = 1;
+                Ok(())
+            }
+            fn next(&mut self) -> Result<()> {
+                enter("next");
+                self.row += 1;
+                Ok(())
+            }
+            fn eof(&self) -> bool {
+                self.row > 1
+            }
+            fn column(&self, ctx: &mut Context, _: c_int) -> Result<()> {
+                enter("column");
+                ctx.set_result(&self.row)
+            }
+            fn rowid(&self) -> Result<i64> {
+                enter("rowid");
+                Ok(self.row)
+            }
+        }
+    }
+
+    #[test]
+    fn test_a_panic_in_a_callback_is_an_error() -> crate::Result<()> {
+        let db = crate::Connection::open_in_memory()?;
+        db.create_module(
+            c"panicking",
+            super::update_module_with_tx::<panicking::Table>(),
+            None,
+        )?;
+        db.execute_batch("CREATE VIRTUAL TABLE t USING panicking")?;
+        for (method, sql) in [
+            ("create", "CREATE VIRTUAL TABLE u USING panicking"),
+            ("best_index", "SELECT * FROM t"),
+            ("open", "SELECT * FROM t"),
+            ("filter", "SELECT * FROM t"),
+            ("next", "SELECT count(*) FROM t"),
+            ("column", "SELECT value FROM t"),
+            ("rowid", "SELECT rowid FROM t"),
+            ("insert", "INSERT INTO t VALUES (1)"),
+            ("update", "UPDATE t SET value = 2"),
+            ("delete", "DELETE FROM t"),
+            ("begin", "INSERT INTO t VALUES (1)"),
+            ("sync", "INSERT INTO t VALUES (1)"),
+        ] {
+            panicking::panic_in(method);
+            let result = db.execute_batch(sql);
+            panicking::panic_in("");
+            let error = result.expect_err(method).to_string();
+            assert!(error.contains("unwinding panic"), "{method}: {error}");
+            // The table still works afterwards
+            db.execute_batch("INSERT INTO t VALUES (1); SELECT count(*) FROM t;")?;
+        }
+        // SQLite does not pass on the message of this one
+        panicking::panic_in("destroy");
+        let result = db.execute_batch("DROP TABLE t");
+        panicking::panic_in("");
+        assert!(result.is_err());
+        // SQLite ignores what these two return
+        for (method, sql) in [
+            ("commit", "INSERT INTO t VALUES (1)"),
+            ("rollback", "BEGIN; INSERT INTO t VALUES (1); ROLLBACK"),
+        ] {
+            panicking::panic_in(method);
+            db.execute_batch(sql)?;
+            panicking::panic_in("");
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_dequote() {
