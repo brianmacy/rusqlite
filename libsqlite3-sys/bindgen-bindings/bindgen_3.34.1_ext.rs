@@ -5089,6 +5089,7 @@ static __SQLITE3_VTAB_CONFIG: ::core::sync::atomic::AtomicPtr<()> = ::core::sync
 pub unsafe fn sqlite3_vtab_config(
     arg1: *mut sqlite3,
     op: ::core::ffi::c_int,
+    arg3: ::core::ffi::c_int,
 ) -> ::core::ffi::c_int {
     let ptr = __SQLITE3_VTAB_CONFIG.load(::core::sync::atomic::Ordering::Acquire);
     assert!(! ptr.is_null(), "SQLite API not initialized or SQLite feature omitted");
@@ -5097,7 +5098,7 @@ pub unsafe fn sqlite3_vtab_config(
         op: ::core::ffi::c_int,
         ...
     ) -> ::core::ffi::c_int = ::core::mem::transmute(ptr);
-    (fun)(arg1, op)
+    (fun)(arg1, op, arg3)
 }
 
 static __SQLITE3_VTAB_ON_CONFLICT: ::core::sync::atomic::AtomicPtr<()> = ::core::sync::atomic::AtomicPtr::new(

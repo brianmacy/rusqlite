@@ -726,7 +726,6 @@ mod loadable_extension {
                 .map(|i| &i.name.as_ref().unwrap().0)
                 .collect();
             let args = &method.inputs;
-            // vtab_config/sqlite3_vtab_config: ok
             let varargs = &method.variadic;
             if varargs.is_some() && "db_config" != name && "log" != name && "vtab_config" != name {
                 continue; // skip ...
@@ -740,6 +739,16 @@ mod loadable_extension {
                         assert!(!ptr.is_null(), "SQLite API not initialized");
                         let fun: unsafe extern "C" fn(#args #varargs) #ty = ::core::mem::transmute(ptr);
                         (fun)(#arg_names, arg3, arg4)
+                    }
+                }
+            } else if "vtab_config" == name {
+                quote::quote! {
+                    static #ptr_name: ::core::sync::atomic::AtomicPtr<()> = ::core::sync::atomic::AtomicPtr::new(::core::ptr::null_mut());
+                    pub unsafe fn #sqlite3_fn_name(#args arg3: ::core::ffi::c_int) #ty {
+                        let ptr = #ptr_name.load(::core::sync::atomic::Ordering::Acquire);
+                        assert!(!ptr.is_null(), "SQLite API not initialized or SQLite feature omitted");
+                        let fun: unsafe extern "C" fn(#args #varargs) #ty = ::core::mem::transmute(ptr);
+                        (fun)(#arg_names, arg3)
                     }
                 }
             } else if "log" == name {

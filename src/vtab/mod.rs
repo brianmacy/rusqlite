@@ -223,7 +223,9 @@ pub struct VTabConnection(*mut ffi::sqlite3);
 impl VTabConnection {
     /// Configure various facets of the virtual table interface
     pub fn config(&mut self, config: VTabConfig) -> Result<()> {
-        check(unsafe { ffi::sqlite3_vtab_config(self.0, config as c_int) })
+        // SQLITE_VTAB_CONSTRAINT_SUPPORT reads a third argument (1 = on); the other options ignore it
+        let on: c_int = 1;
+        check(unsafe { ffi::sqlite3_vtab_config(self.0, config as c_int, on) })
     }
 
     /// Get access to the underlying SQLite database connection handle.
