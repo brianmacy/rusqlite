@@ -107,6 +107,10 @@ const ZERO_MODULE: ffi::sqlite3_module = unsafe {
 macro_rules! module {
     ($lt:lifetime, $vt:ty, $ct:ty, $xcreate:expr, $xdestroy:expr, $xupdate:expr,
          $xbegin:expr, $xsync:expr, $xcommit:expr, $xrollback:expr, $xintegrity:expr) => {
+        module!($lt, $vt, $ct, $xcreate, $xdestroy, $xupdate, $xbegin, $xsync, $xcommit, $xrollback, $xintegrity, None)
+    };
+    ($lt:lifetime, $vt:ty, $ct:ty, $xcreate:expr, $xdestroy:expr, $xupdate:expr,
+         $xbegin:expr, $xsync:expr, $xcommit:expr, $xrollback:expr, $xintegrity:expr, $xrename:expr) => {
     &Module {
         base: ffi::sqlite3_module {
             // Use iVersion 4 to enable xIntegrity (SQLite 3.44.0+)
@@ -129,7 +133,7 @@ macro_rules! module {
             xCommit: $xcommit,
             xRollback: $xrollback,
             xFindFunction: None,
-            xRename: None,
+            xRename: $xrename,
             xIntegrity: $xintegrity,
             ..ZERO_MODULE
         },
@@ -171,6 +175,22 @@ pub fn update_module_with_tx<'vtab, T: TransactionVTab<'vtab>>() -> &'static Mod
         _ => {
             module!('vtab, T, T::Cursor, Some(rust_create::<T>), Some(rust_destroy::<T>), Some(rust_update::<T>), Some(rust_begin::<T>), Some(rust_sync::<T>), Some(rust_commit::<T>), Some(rust_rollback::<T>), Some(rust_integrity::<T>))
         }
+    }
+}
+
+/// Create a modifiable virtual table implementation with support for transactions and `ALTER TABLE ... RENAME TO`.
+///
+/// Without a rename method, `SQLite` renames the virtual table and tells nobody.
+///
+/// Step 2 of [Creating New Virtual Table Implementations](https://sqlite.org/vtab.html#creating_new_virtual_table_implementations).
+#[must_use]
+pub fn update_module_with_tx_and_rename<'vtab, T: RenameVTab<'vtab>>() -> &'static Module<'vtab, T>
+{
+    match T::KIND {
+        VTabKind::Default => {
+            module!('vtab, T, T::Cursor, Some(rust_create::<T>), Some(rust_destroy::<T>), Some(rust_update::<T>), Some(rust_begin::<T>), Some(rust_sync::<T>), Some(rust_commit::<T>), Some(rust_rollback::<T>), Some(rust_integrity::<T>), Some(rust_rename::<T>))
+        }
+        _ => update_module_with_tx::<T>(),
     }
 }
 
@@ -373,6 +393,17 @@ pub trait TransactionVTab<'vtab>: UpdateVTab<'vtab> {
     fn rollback(&mut self) -> Result<()> {
         Ok(())
     }
+}
+
+/// Writable virtual table instance that can be renamed.
+///
+/// (See [SQLite doc](https://sqlite.org/vtab.html#the_xrename_method))
+pub trait RenameVTab<'vtab>: TransactionVTab<'vtab> {
+    /// The table gets the name `new_name`, in the same database. Rename what is stored under the old name.
+    ///
+    /// An error refuses the rename and undoes what was changed. After a rename `SQLite` connects to the table again,
+    /// with the new name.
+    fn rename(&mut self, new_name: &str) -> Result<()>;
 }
 
 /// Index constraint operator.
@@ -1529,6 +1560,18 @@ where
     vtab_error(vtab, no_unwind(|| (*vt).rollback()))
 }
 
+unsafe extern "C" fn rust_rename<'vtab, T>(
+    vtab: *mut sqlite3_vtab,
+    new_name: *const c_char,
+) -> c_int
+where
+    T: RenameVTab<'vtab>,
+{
+    let vt = vtab.cast::<T>();
+    let renamed = no_unwind(|| (*vt).rename(CStr::from_ptr(new_name).to_str()?));
+    vtab_error(vtab, renamed)
+}
+
 /// Virtual table cursors can set an error message by assigning a string to
 /// `zErrMsg`.
 unsafe fn cursor_error<T>(cursor: *mut sqlite3_vtab_cursor, result: Result<T>) -> c_int {
@@ -1734,6 +1777,16 @@ mod test {
             }
         }
 
+        impl RenameVTab<'_> for Table {
+            fn rename(&mut self, new_name: &str) -> Result<()> {
+                enter("rename");
+                match new_name {
+                    "refused" => Err(Error::ModuleError("not this name".to_owned())),
+                    _ => Ok(()),
+                }
+            }
+        }
+
         unsafe impl VTabCursor for Cursor<'_> {
             fn filter(&mut self, _: c_int, _: Option<&str>, _: &Filters<'_>) -> Result<()> {
                 enter("filter");
@@ -1812,6 +1865,28 @@ mod test {
         db.prepare("PRAGMA integrity_check")?
             .query_map([], |row| row.get(0))?
             .collect()
+    }
+
+    #[test]
+    fn test_a_table_can_refuse_a_rename() -> crate::Result<()> {
+        let db = crate::Connection::open_in_memory()?;
+        db.create_module(
+            c"panicking",
+            super::update_module_with_tx_and_rename::<panicking::Table>(),
+            None,
+        )?;
+        db.execute_batch("CREATE VIRTUAL TABLE t USING panicking")?;
+        let error = db.execute_batch("ALTER TABLE t RENAME TO refused");
+        let error = error.expect_err("the table refused").to_string();
+        assert!(error.contains("not this name"), "{error}");
+
+        panicking::panic_in("rename");
+        let result = db.execute_batch("ALTER TABLE t RENAME TO u");
+        panicking::panic_in("");
+        let error = result.expect_err("the table panicked").to_string();
+        assert!(error.contains("unwinding panic"), "{error}");
+
+        db.execute_batch("SELECT * FROM t; ALTER TABLE t RENAME TO u; SELECT * FROM u")
     }
 
     #[test]
